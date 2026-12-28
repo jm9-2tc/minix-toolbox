@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # CONFIG
 
@@ -9,10 +9,10 @@ MINIX_IMAGE_URL="http://www.ia.pw.edu.pl/~tkruk/edu/soi.b/lab/minix/minix203.img
 WORKDIR="."
 TOOLBOX_SUBDIR="$WORKDIR/.minix-toolbox"
 MINIX_SOURCES_DIR="$WORKDIR/minix_sources"
-MINIX_USR_MOUNT_DIR="$TOOLBOX_SUBDIR/mnt_usr"
-MINIX_ROOT_MOUNT_DIR="$TOOLBOX_SUBDIR/mnt_root"
 MINIX_BASE_IMAGE_PATH="$TOOLBOX_SUBDIR/minix.base.img"
 MINIX_WORK_IMAGE_PATH="$TOOLBOX_SUBDIR/minix.work.img"
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
 # qemu minix communication
 HOST=127.0.0.1
@@ -23,13 +23,49 @@ MINIX_TTY01_PORT=4003
 # END CONFIG
 
 # common utilities
+echo_err() {
+  echo "$SCRIPT_NAME: error: $1" 1>&2
+}
 
 SCRIPT_VERSION="v0.1.3"
 SCRIPT_NAME=$(basename "$0")
 
-echo_err() {
-  echo "$SCRIPT_NAME: error: $1" 1>&2
+# OS compatibility layer
+validate_os() {
+  OS="$(uname -s)"
+  ARCH="$(uname -m)"
+
+  echo "OS: $OS ($ARCH)"
+
+  if [[ "$OS" = "Darwin" && "$ARCH" =~ ^(arm64|aarch64)$ ]]; then
+    OS_NAME="macos_arm64"
+    return 0
+  elif [[ "$OS" = "Linux" ]]; then
+    OS_NAME="linux"
+    return 0
+  fi
+
+  echo_err "Unsupported OS: $OS ($ARCH)"
+  exit 1
 }
+
+OS_NAME=""
+QEMU_DISPLAY=""
+validate_os
+
+if [ "$OS_NAME" = "macos_arm64" ] && ! sed --version >/dev/null 2>&1; then
+  sed_i() { sed -i '' "$@"; }
+else
+  sed_i() { sed -i "$@"; }
+fi
+
+if [ "$OS_NAME" = "macos_arm64" ]; then
+  QEMU_DISPLAY="cocoa"
+else
+  QEMU_DISPLAY="gtk"
+fi
+
+
 
 # minix emulation control
 
@@ -68,10 +104,8 @@ minix_wait_for_terminal() {
   echo "Waiting for minix terminal to start."
 
   while [ $retries -ge 0 ]; do
-    if IFS= read -r -d '' -n 1 -t 1 char <&4; then
-      if [ "$char" = "#" ]; then
-        return 0
-      fi
+    if IFS= read -r -d '' -n 1 -t 5 char <&4; then
+      test "$char" = "#" && return 0
     fi
 
     sleep 1
@@ -88,7 +122,7 @@ minix_start_emulation() {
   # $2 - minix emul pid ref
   # $3 - should use display? (0/1)
   local -n pid=$2
-  local display_mode=$( ([ "$3" == 1 ] && echo 'gtk') || echo 'none' )
+  local display_mode=$( ([ "$3" == 1 ] && echo "$QEMU_DISPLAY") || echo 'none' )
 
   qemu-system-i386 \
     -display "$display_mode" \
@@ -179,81 +213,17 @@ minix_exec_and_stream() {
   return 0
 }
 
-# minix images mounting
+# minixcp interface
 
-minix_read_image_subpartitions_info() {
-  trap "$(set +o | grep errexit); trap - ERR" RETURN && set -e  # exit on err
-  local img_path=$1
-  local -n root_offs=$2 root_siz=$3 usr_offs=$4 usr_siz=$5
-
-  trap 'echo_err "Failed to read minix subpartitions from the image file"; return 1;' ERR
-
-  if ! [ -f "$img_path" ]; then
-    echo_err "minix image was not found at $img_path"
-    false # finish with err
-  fi
-
-  local mbr_sig=$(od -An -j 510 -N 2 -t x2 --endian big "$img_path" | tr -d ' ')
-  if [ $mbr_sig != "55aa" ]; then
-    echo_err "minix image file has invalid MBR signature"
-    false # finish with err
-  fi
-
-  # read partition 0 offset
-  local p0_sector=$(od -An -j 454 -N 4 -t u4 "$img_path")
-  local p0_offset=$((p0_sector * 512))
-
-  # read minix subpartition offsets
-  local minix_subpart_base=$((p0_offset + 446))
-  local root_sector=$(od -An -j $((minix_subpart_base + 8)) -N 4 -t u4 "$img_path")
-  local root_size_sec=$(od -An -j $((minix_subpart_base + 12)) -N 4 -t u4 "$img_path")
-  local usr_sector=$(od -An -j $((minix_subpart_base + 40)) -N 4 -t u4 "$img_path")
-  local usr_size_sec=$(od -An -j $((minix_subpart_base + 44)) -N 4 -t u4 "$img_path")
-
-  root_offs=$(($root_sector * 512))
-  root_siz=$(($root_size_sec * 512))
-  usr_offs=$(($usr_sector * 512))
-  usr_siz=$(($usr_size_sec * 512))
-
-  return 0
-}
-
-minix_mount_img() {
-  # $1 - image path
-  trap "$(set +o | grep errexit); trap - ERR" RETURN && set -e  # exit on err
-  local mounts_failed=0
-  local root_offset root_size usr_offset usr_size
-
-  minix_read_image_subpartitions_info "$1" root_offset root_size usr_offset usr_size
-
-  trap \
-    $'minix_umount_img 2>/dev/null; echo_err "Failed to mount the minix image. Make sure the image isn\'t already mounted."; return 1;' \
-    ERR
-  mount -t minix -o loop,offset="$root_offset",sizelimit="$root_size" "$1" "$MINIX_ROOT_MOUNT_DIR"
-  mount -t minix -o loop,offset="$usr_offset",sizelimit="$usr_size" "$1" "$MINIX_USR_MOUNT_DIR"
-
-  cat <<EOF
-Mounted minix image partitions:
-/        offset: $root_offset, size: $root_size, mounted at: "$MINIX_ROOT_MOUNT_DIR"
-/usr     offset: $usr_offset, size: $usr_size, mounted at: "$MINIX_USR_MOUNT_DIR"
-EOF
-
-  return 0
-}
-
-minix_umount_img() {
-  echo "Unmounting minix image partitions"
-
-  sync
-  umount "$MINIX_USR_MOUNT_DIR"
-  umount "$MINIX_ROOT_MOUNT_DIR"
+minix_exec_minixcp() {
+  python3 "$SCRIPT_DIR/minixcp.py" "$@"
 }
 
 # minix image download
 
 minix_download_base_image() {
   echo "Downloading minix image..."
-  wget -O "$MINIX_BASE_IMAGE_PATH" "$MINIX_IMAGE_URL" ||
+  curl -fSL -o "$MINIX_BASE_IMAGE_PATH" "$MINIX_IMAGE_URL" ||
     {
       echo_err "Failed to download minix image from URL provided in config."
       return 1
@@ -264,8 +234,8 @@ minix_download_base_image() {
 # toolbox common functions
 
 toolbox_init_dirs() {
-  rm -r "$TOOLBOX_SUBDIR"
-  mkdir "$TOOLBOX_SUBDIR" "$MINIX_USR_MOUNT_DIR" "$MINIX_ROOT_MOUNT_DIR" ||
+  test -d "$TOOLBOX_SUBDIR" && rm -r "$TOOLBOX_SUBDIR"
+  mkdir "$TOOLBOX_SUBDIR" ||
     {
       echo_err "Failed to prepare $SCRIPT_NAME subdirectories."
       return 1
@@ -273,16 +243,16 @@ toolbox_init_dirs() {
   return 0
 }
 
-toolbox_copy_source_dirs_from_mounted_image() {
+toolbox_copy_source_dirs_from_image() {
   # $1 image path
   trap "$(set +o | grep errexit); trap - ERR" RETURN && set -e  # exit on err
   trap 'return 1;' ERR
 
-  rm -rf "$MINIX_SOURCES_DIR"
+  test -d "$MINIX_SOURCES_DIR" && rm -rf "$MINIX_SOURCES_DIR"
   mkdir "$MINIX_SOURCES_DIR"
 
-  cp -rf "$MINIX_USR_MOUNT_DIR/src/." "$MINIX_SOURCES_DIR/src"
-  cp -rf "$MINIX_USR_MOUNT_DIR/include/." "$MINIX_SOURCES_DIR/include"
+  minix_exec_minixcp get "$MINIX_BASE_IMAGE_PATH" "/usr/src" "$MINIX_SOURCES_DIR/src"
+  minix_exec_minixcp get "$MINIX_BASE_IMAGE_PATH" "/usr/include" "$MINIX_SOURCES_DIR/include"
 }
 
 toolbox_workspace_check() {
@@ -307,15 +277,16 @@ prog_img_setup() {
   fi
   minix_download_base_image
 
-  minix_mount_img "$MINIX_BASE_IMAGE_PATH"
-  trap 'minix_umount_img; return 1;' ERR
+  # copy config files to host
+  minix_exec_minixcp get "$MINIX_BASE_IMAGE_PATH" "/usr/include/minix/config.h" "/tmp/minix_config"
+  minix_exec_minixcp get "$MINIX_BASE_IMAGE_PATH" "/usr/etc/rc" "/tmp/minix_rc"
 
   # enable 2 rs232 serial ports in config.h
-  sed -i 's/^#define[ \t]\+NR_RS_LINES[ \t]\+[0-9]\+/#define	NR_RS_LINES        2/' "${MINIX_USR_MOUNT_DIR}/include/minix/config.h"
+  sed_i -E $'s/^#define[[:blank:]]+NR_RS_LINES[[:blank:]]+[0-9]+/#define\tNR_RS_LINES        2/' /tmp/minix_config
 
   # create bootstrap script
   echo "Creating bootstrap script."
-  cat <<EOF >"${MINIX_USR_MOUNT_DIR}/etc/bootstrap.sh"
+  cat <<EOF >/tmp/minix_bootstrap
 #!/bin/sh
 rm build.log
 cd /usr/src/tools
@@ -329,12 +300,12 @@ fi
 rm -f /usr/etc/bootstrap.sh
 shutdown
 EOF
-  chmod +x "${MINIX_USR_MOUNT_DIR}/etc/bootstrap.sh"
+  chmod +x "/tmp/minix_bootstrap"
 
   # add bootstrap.sh running to /usr/etc/rc start script
   echo "Adding bootstrap script to /usr/etc/rc"
-  if ! grep -q "bootstrap.sh" "${MINIX_USR_MOUNT_DIR}/etc/rc"; then
-    cat <<EOF >>"${MINIX_USR_MOUNT_DIR}/etc/rc"
+  if ! grep -q "bootstrap.sh" "/tmp/minix_rc"; then
+    cat <<EOF >>/tmp/minix_rc
 echo "Checking bootstrap"
 if [ -f /usr/etc/bootstrap.sh ]; then
     echo "Running bootstrap"
@@ -343,9 +314,12 @@ fi
 EOF
   fi
 
-  trap - ERR
-  minix_umount_img
+  # copy config files back to minix
+  minix_exec_minixcp put "$MINIX_BASE_IMAGE_PATH" "/tmp/minix_config" "/usr/include/minix/config.h"
+  minix_exec_minixcp put "$MINIX_BASE_IMAGE_PATH" "/tmp/minix_rc" "/usr/etc/rc"
+  minix_exec_minixcp put "$MINIX_BASE_IMAGE_PATH" "/tmp/minix_bootstrap" "/usr/etc/bootstrap.sh"
 
+  # recompile minix kernel with changed config
   echo "Recompiling kernel"
 
   local emul_pid
@@ -361,13 +335,11 @@ EOF
   trap - ERR
   minix_finish_emulation "$emul_pid"
 
-  minix_mount_img "$MINIX_BASE_IMAGE_PATH"
-  trap 'minix_umount_img; return 1;' ERR
-
   # read recompilation status from logs
+  minix_exec_minixcp get "$MINIX_BASE_IMAGE_PATH" "/bootstrap.log" "/tmp/minix_bootstrap.log"
   local build_status=2 # 0 - success, 1 - error, 2 - unfinished
-  if [ -f "${MINIX_ROOT_MOUNT_DIR}/bootstrap.log" ]; then
-    local status=$(sed -n '${s/\r$//;p}' "${MINIX_ROOT_MOUNT_DIR}/bootstrap.log")
+  if [ -f /tmp/minix_bootstrap.log ]; then
+    local status=$(tail -n 1 /tmp/minix_bootstrap.log | tr -d '\r')
     if [ "$status" = "BUILD_SUCCESS" ]; then
       build_status=0
     elif [ "$status" = "BUILD_FAILURE" ]; then
@@ -379,7 +351,7 @@ EOF
     echo "Minix recompilation completed successfully. The image is now ready to be used with minix-toolbox automation."
   elif [ $build_status = 1 ]; then
     echo_err "Something went wrong while recompiling minix:"
-    cat "${MINIX_ROOT_MOUNT_DIR}/bootstrap.log"
+    cat /tmp/minix_bootstrap.log
     false # produce error to clean up and finish
   else
     echo_err "Minix recompilation wasn't completed. Try increasing build timeout."
@@ -387,16 +359,15 @@ EOF
   fi
 
   # modify ttytab to run terminal at tty00 serial
-  sed -i 's/^tty00.*$/tty00\t\tvt100\t\t"\/bin\/sh"/' "${MINIX_ROOT_MOUNT_DIR}/etc/ttytab"
+  minix_exec_minixcp get "$MINIX_BASE_IMAGE_PATH" "/etc/ttytab" "/tmp/minix_ttytab"
+  sed_i $'s|^tty00.*$|tty00\t\tvt100\t\t"/bin/sh"|' /tmp/minix_ttytab
+  minix_exec_minixcp put "$MINIX_BASE_IMAGE_PATH" "/tmp/minix_ttytab" "/etc/ttytab"
 
   # copy minix source files
   if [ "$1" == 0 ]; then
     echo "Copying source files from minix image"
-    toolbox_copy_source_dirs_from_mounted_image
+    toolbox_copy_source_dirs_from_image
   fi
-
-  trap - ERR
-  minix_umount_img
 
   # copy base image as work image
   cp "$MINIX_BASE_IMAGE_PATH" "$MINIX_WORK_IMAGE_PATH"
@@ -441,35 +412,25 @@ prog_run() {
   esac
 
   # copy script to minix image
-  minix_mount_img "$MINIX_WORK_IMAGE_PATH"
-  trap 'minix_umount_img; return 1;' ERR
-
   echo "Sending script to minix"
-  local dir_path="$MINIX_USR_MOUNT_DIR/run_script"
-  rm -rf "$dir_path"
-  mkdir "$dir_path"
-  cp "$1" "$dir_path"
-  chown -R 0:0 "$MINIX_USR_MOUNT_DIR/run_script"
+  minix_exec_minixcp put "$MINIX_WORK_IMAGE_PATH" "$1" "/root/$filename"
 
-  minix_umount_img
-  trap - ERR
-
+  # start minix
   local emul_pid
   minix_start_emulation "$MINIX_WORK_IMAGE_PATH" emul_pid "$2"
   trap 'minix_finish_emulation; return 1;' ERR
 
   # run script (after compilation if it is a C file)
   if minix_wait_for_terminal; then
-    local marker='__RUN_MARKER__';
     if [ $is_c_script == 1 ]; then
       local out_prog_name="${filename%.*}"
       echo "Compiling C script..."
-      minix_exec_and_stream "cd /usr/run_script/ && cc -o '$out_prog_name' '$filename'"
+      minix_exec_and_stream "cd /root && cc -o '$out_prog_name' '$filename'"
       filename="$out_prog_name"
     fi
 
     echo "Running script..."
-    minix_exec_and_stream "cd /usr/run_script/ && chmod +x '$filename' && './$filename'"
+    minix_exec_and_stream "cd /root && chmod +x '$filename' && './$filename'"
 
     echo "Script execution finished."
   fi
@@ -480,33 +441,20 @@ prog_run() {
 
 prog_push_sources() {
   trap "$(set +o | grep errexit); trap - ERR" RETURN && set -e  # exit on err
+  trap 'echo_err "Failed to push source files"' ERR
   echo "Pushing source files to minix image"
-  minix_mount_img "$MINIX_WORK_IMAGE_PATH"
-  trap 'minix_umount_img; echo_err "Failed to push source files";' ERR
-
-  rm -rf "$MINIX_USR_MOUNT_DIR/src"
-  rm -rf "$MINIX_USR_MOUNT_DIR/include"
-
-  cp -rf "$MINIX_SOURCES_DIR/src/." "$MINIX_USR_MOUNT_DIR/src"
-  cp -rf "$MINIX_SOURCES_DIR/include/." "$MINIX_USR_MOUNT_DIR/include"
-
-  chown -R 0:0 "$MINIX_USR_MOUNT_DIR/src"
-  chown -R 0:0 "$MINIX_USR_MOUNT_DIR/include"
-
+  minix_exec_minixcp put "$MINIX_WORK_IMAGE_PATH" "$MINIX_SOURCES_DIR/src" "/usr/src"
+  minix_exec_minixcp put "$MINIX_WORK_IMAGE_PATH" "$MINIX_SOURCES_DIR/include" "/usr/include"
   echo "Successfully pushed source files"
-  minix_umount_img
 }
 
 prog_pull_sources() {
   trap "$(set +o | grep errexit); trap - ERR" RETURN && set -e  # exit on err
+  trap 'echo_err "Failed to pull source files"' ERR
   echo "Pulling source files from minix image"
-  minix_mount_img "$MINIX_WORK_IMAGE_PATH"
-  trap 'minix_umount_img; echo_err "Failed to pull source files";' ERR
-
-  toolbox_copy_source_dirs_from_mounted_image
-
+  minix_exec_minixcp get "$MINIX_WORK_IMAGE_PATH" "/usr/src" "$MINIX_SOURCES_DIR/src"
+  minix_exec_minixcp get "$MINIX_WORK_IMAGE_PATH" "/usr/include" "$MINIX_SOURCES_DIR/include"
   echo "Successfully pulled source files"
-  minix_umount_img
 }
 
 # CLI utilities
@@ -592,6 +540,7 @@ EOF
 }
 
 # entrypoint
+echo "$OS_NAME"
 
 if [ $# -lt 1 ]; then
   print_usage
@@ -616,13 +565,6 @@ push)
   ;;
 pull)
   cli_pull "$@"
-  ;;
-# TEMPORARY:
-mount)
-  minix_mount_img "$MINIX_WORK_IMAGE_PATH"
-  ;;
-umount)
-  minix_umount_img
   ;;
 help | --help | -h)
   print_usage
