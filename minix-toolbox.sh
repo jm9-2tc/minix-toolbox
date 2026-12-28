@@ -12,7 +12,7 @@ MINIX_SOURCES_DIR="$WORKDIR/minix_sources"
 MINIX_BASE_IMAGE_PATH="$TOOLBOX_SUBDIR/minix.base.img"
 MINIX_WORK_IMAGE_PATH="$TOOLBOX_SUBDIR/minix.work.img"
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_DIR="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")"
 
 # qemu minix communication
 HOST=127.0.0.1
